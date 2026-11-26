@@ -1,0 +1,6 @@
+{
+  "name": "Duta Dance",
+  "description": "Aesthetic 2.5D Three.js rhythm dance game starring Dudu & Bubu with automatic beatmap generation for custom MP3, OGG, and WAV tracks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
