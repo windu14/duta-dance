@@ -49,9 +49,11 @@ import {
   JUDGEMENT_CONFIG,
   type JudgementEvent,
   type MusicTrack,
+  type ParticleStyle,
   type PlayerProfile,
   SHOP_ITEMS,
   type SingleCharacterId,
+  type StageThemeId,
 } from './types/game';
 
 interface FolderApiTrack {
@@ -64,6 +66,7 @@ interface FolderApiTrack {
 }
 
 type MusicFilterTab = 'all' | 'folder' | 'builtin' | 'upload';
+type ShopFilterTab = 'all' | 'char' | 'fx' | 'theme';
 
 const PROFILE_STORAGE_KEY = 'duta_dance_profile_v3';
 
@@ -79,7 +82,7 @@ const DEFAULT_PROFILE: PlayerProfile = {
   bestScore: 0,
   bestCombo: 0,
   songsPlayed: 0,
-  coins: 150,
+  coins: 200,
   ownedItems: [],
   equippedByChar: {
     dudu: { ...EMPTY_CHAR_LOADOUT },
@@ -87,6 +90,8 @@ const DEFAULT_PROFILE: PlayerProfile = {
     riko: { ...EMPTY_CHAR_LOADOUT },
   },
   equippedStageLightId: null,
+  equippedParticleId: null,
+  equippedStageThemeId: null,
   records: {},
 };
 
@@ -165,6 +170,9 @@ function loadProfile(): PlayerProfile {
         bubu: { ...EMPTY_CHAR_LOADOUT, ...(parsed.equippedByChar?.bubu || {}) },
         riko: { ...EMPTY_CHAR_LOADOUT, ...(parsed.equippedByChar?.riko || {}) },
       },
+      equippedStageLightId: parsed.equippedStageLightId ?? null,
+      equippedParticleId: parsed.equippedParticleId ?? null,
+      equippedStageThemeId: parsed.equippedStageThemeId ?? null,
       records: parsed.records || {},
     };
   } catch {
@@ -209,6 +217,7 @@ function createInitialStats(): GameStats {
     health: 75,
     bonusCharge: 0,
     bonusStars: 0,
+    bonusRemainingSec: 0,
     lastJudgement: null,
     danceTimeActive: false,
   };
@@ -226,6 +235,7 @@ export default function App() {
   const [nameSavedBanner, setNameSavedBanner] = useState(false);
 
   const [showShopModal, setShowShopModal] = useState(false);
+  const [shopCategory, setShopCategory] = useState<ShopFilterTab>('all');
 
   const [folderTracks, setFolderTracks] = useState<MusicTrack[]>([]);
   const [uploadedTracks, setUploadedTracks] = useState<MusicTrack[]>([]);
@@ -254,7 +264,10 @@ export default function App() {
   const [startingQuickPlay, setStartingQuickPlay] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
 
+  const [autoPreviewEnabled, setAutoPreviewEnabled] = useState(true);
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [previewTrackId, setPreviewTrackId] = useState<string | null>(null);
+  const [previewSecondsLeft, setPreviewSecondsLeft] = useState(0);
   const [previewMoveSeq, setPreviewMoveSeq] = useState(0);
 
   const [countdown, setCountdown] = useState<number | null>(null);
@@ -276,8 +289,12 @@ export default function App() {
   const audioStartTimeRef = useRef<number>(0);
   const pausedOffsetRef = useRef<number>(0);
   const decodedCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const chorusCacheRef = useRef<Map<string, number>>(new Map());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const countdownTimerRef = useRef<number | null>(null);
+  const previewTickTimerRef = useRef<number | null>(null);
+  const hoverPreviewTimerRef = useRef<number | null>(null);
+  const previewRequestSeqRef = useRef<number>(0);
   const prevBonusActiveRef = useRef(false);
   const resultRecordedRef = useRef(false);
 
@@ -303,6 +320,16 @@ export default function App() {
     () => resolveStageLoadout(profile.equippedByChar.riko),
     [profile.equippedByChar.riko],
   );
+
+  const activeParticleStyle: ParticleStyle = useMemo(() => {
+    const found = SHOP_ITEMS.find((i) => i.id === profile.equippedParticleId);
+    return found?.particleStyle ?? 'default';
+  }, [profile.equippedParticleId]);
+
+  const activeStageTheme: StageThemeId = useMemo(() => {
+    const found = SHOP_ITEMS.find((i) => i.id === profile.equippedStageThemeId);
+    return found?.stageTheme ?? 'default';
+  }, [profile.equippedStageThemeId]);
 
   // Sync shop target character when selecting a single character
   useEffect(() => {
@@ -338,7 +365,7 @@ export default function App() {
     }
   };
 
-  // Strictly equip item to ONLY the targeted single character (or stage if slot === 'stage')
+  // Strictly equip item to ONLY the targeted single character (or global stage/FX)
   const handleShopBuyOrToggle = (itemId: string) => {
     const item = SHOP_ITEMS.find((x) => x.id === itemId);
     if (!item || !item.available) return;
@@ -360,6 +387,26 @@ export default function App() {
           coins: nextCoins,
           ownedItems: nextOwned,
           equippedStageLightId: isStageActive ? null : item.id,
+        };
+      }
+
+      if (item.slot === 'particle') {
+        const isFxActive = prev.equippedParticleId === item.id;
+        return {
+          ...prev,
+          coins: nextCoins,
+          ownedItems: nextOwned,
+          equippedParticleId: isFxActive ? null : item.id,
+        };
+      }
+
+      if (item.slot === 'stageTheme') {
+        const isThemeActive = prev.equippedStageThemeId === item.id;
+        return {
+          ...prev,
+          coins: nextCoins,
+          ownedItems: nextOwned,
+          equippedStageThemeId: isThemeActive ? null : item.id,
         };
       }
 
@@ -427,9 +474,18 @@ export default function App() {
   }, [sfxVolume, isMuted]);
 
   const stopAudioPlayback = useCallback(() => {
+    previewRequestSeqRef.current += 1;
     if (countdownTimerRef.current !== null) {
       window.clearInterval(countdownTimerRef.current);
       countdownTimerRef.current = null;
+    }
+    if (previewTickTimerRef.current !== null) {
+      window.clearInterval(previewTickTimerRef.current);
+      previewTickTimerRef.current = null;
+    }
+    if (hoverPreviewTimerRef.current !== null) {
+      window.clearTimeout(hoverPreviewTimerRef.current);
+      hoverPreviewTimerRef.current = null;
     }
     if (sourceNodeRef.current) {
       try {
@@ -442,10 +498,12 @@ export default function App() {
       sourceNodeRef.current = null;
     }
     setPreviewPlaying(false);
+    setPreviewTrackId(null);
+    setPreviewSecondsLeft(0);
   }, []);
 
   const startBufferAtOffset = useCallback(
-    (buffer: AudioBuffer, offsetSec: number, loop = false) => {
+    (buffer: AudioBuffer, offsetSec: number, loop = false, durationSec?: number) => {
       stopAudioPlayback();
       const ctx = getOrCreateAudioCtx();
       const analyser = analyserRef.current;
@@ -458,7 +516,11 @@ export default function App() {
 
       const startAt = ctx.currentTime + 0.04;
       audioStartTimeRef.current = startAt - offsetSec;
-      source.start(startAt, offsetSec);
+      if (durationSec !== undefined) {
+        source.start(startAt, offsetSec, durationSec);
+      } else {
+        source.start(startAt, offsetSec);
+      }
       sourceNodeRef.current = source;
     },
     [getOrCreateAudioCtx, stopAudioPlayback],
@@ -507,10 +569,52 @@ export default function App() {
     scanMusicFolder(true);
   }, [scanMusicFolder]);
 
+  const playChorusPreviewForTrack = useCallback(
+    async (track: MusicTrack) => {
+      if (track.sizeBytes === 0) return;
+      const reqId = ++previewRequestSeqRef.current;
+
+      try {
+        const ctx = getOrCreateAudioCtx();
+        let buffer = decodedCacheRef.current.get(track.id);
+        if (!buffer) {
+          buffer = await decodeMusicTrack(track, ctx);
+          decodedCacheRef.current.set(track.id, buffer);
+        }
+        if (reqId !== previewRequestSeqRef.current) return;
+
+        let chorusStart = chorusCacheRef.current.get(track.id);
+        if (chorusStart === undefined) {
+          const quickChart = analyzeAudioToChart(buffer, difficulty, track.bpmHint);
+          chorusStart = quickChart.chorusStartSec;
+          chorusCacheRef.current.set(track.id, chorusStart);
+        }
+
+        const clipLen = Math.min(10, Math.max(2, buffer.duration - chorusStart));
+        startBufferAtOffset(buffer, chorusStart, false, clipLen);
+        setPreviewPlaying(true);
+        setPreviewTrackId(track.id);
+
+        const startedAt = performance.now();
+        setPreviewSecondsLeft(Math.ceil(clipLen));
+        previewTickTimerRef.current = window.setInterval(() => {
+          const elapsedPreview = (performance.now() - startedAt) / 1000;
+          const rem = Math.max(0, Math.ceil(clipLen - elapsedPreview));
+          setPreviewSecondsLeft(rem);
+          if (elapsedPreview >= clipLen) {
+            stopAudioPlayback();
+          }
+        }, 200);
+      } catch {
+        // Ignore preview decode errors silently on hover
+      }
+    },
+    [difficulty, getOrCreateAudioCtx, startBufferAtOffset, stopAudioPlayback],
+  );
+
   useEffect(() => {
     if (screen !== 'songs') return;
     let cancelled = false;
-    stopAudioPlayback();
 
     async function prepareTrack() {
       if (selectedTrack.sizeBytes === 0) {
@@ -533,6 +637,7 @@ export default function App() {
         }
         if (cancelled) return;
         const analyzed = analyzeAudioToChart(buffer, difficulty, selectedTrack.bpmHint);
+        chorusCacheRef.current.set(selectedTrack.id, analyzed.chorusStartSec);
         setChart(analyzed);
       } catch (err) {
         if (!cancelled) {
@@ -552,19 +657,24 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedTrack, difficulty, screen, getOrCreateAudioCtx, stopAudioPlayback]);
+  }, [selectedTrack, difficulty, screen, getOrCreateAudioCtx]);
 
   const toggleSongPreview = useCallback(() => {
     if (!chart) return;
     sfxEngine.playUiClick();
-    if (previewPlaying) {
+    if (previewPlaying && previewTrackId === selectedTrack.id) {
       stopAudioPlayback();
     } else {
-      const startPos = Math.min(Math.max(0, chart.duration * 0.2), Math.max(0, chart.duration - 10));
-      startBufferAtOffset(chart.audioBuffer, startPos, true);
-      setPreviewPlaying(true);
+      playChorusPreviewForTrack(selectedTrack);
     }
-  }, [chart, previewPlaying, startBufferAtOffset, stopAudioPlayback]);
+  }, [
+    chart,
+    playChorusPreviewForTrack,
+    previewPlaying,
+    previewTrackId,
+    selectedTrack,
+    stopAudioPlayback,
+  ]);
 
   const getAudioTime = useCallback(() => {
     if (countdown !== null) return -1;
@@ -583,6 +693,8 @@ export default function App() {
         ...n,
         hit: false,
         missed: false,
+        holding: false,
+        holdCompleted: false,
       }));
       setChart(targetChart);
       setActiveNotes(freshNotes);
@@ -698,6 +810,15 @@ export default function App() {
     const timer = window.setInterval(() => {
       const now = getAudioTime();
       setElapsedTime(Math.min(chart.duration, now));
+      setStats((prev) => {
+        if (!prev.danceTimeActive || prev.bonusRemainingSec <= 0) return prev;
+        const nextRem = Math.max(0, prev.bonusRemainingSec - 0.08);
+        if (nextRem <= 0) {
+          prevBonusActiveRef.current = false;
+          return { ...prev, bonusRemainingSec: 0, danceTimeActive: false };
+        }
+        return { ...prev, bonusRemainingSec: nextRem };
+      });
       if (now >= chart.duration + 0.35) {
         stopAudioPlayback();
         sfxEngine.playResultFanfare();
@@ -756,29 +877,51 @@ export default function App() {
   const handleJudgement = useCallback((event: JudgementEvent) => {
     setStats((prev) => {
       const isHit = event.type !== 'miss';
-      const nextCombo = isHit ? prev.combo + 1 : 0;
+      // Grace shield: if in Bonus Fever with >= 35% charge, 1 miss drains shield instead of resetting combo!
+      const shieldSavesCombo =
+        !isHit && prev.danceTimeActive && prev.bonusCharge >= 35 && prev.bonusRemainingSec > 1.5;
+
+      const nextCombo = isHit ? prev.combo + 1 : shieldSavesCombo ? prev.combo : 0;
 
       const chargeGain =
-        event.type === 'perfect' ? 14 : event.type === 'bagus' ? 9 : event.type === 'good' ? 5 : -12;
-      let nextCharge = Math.max(0, Math.min(100, prev.bonusCharge + chargeGain));
+        event.type === 'perfect'
+          ? 14
+          : event.type === 'bagus'
+            ? 9
+            : event.type === 'good'
+              ? 5
+              : shieldSavesCombo
+                ? -28
+                : -12;
+      const nextCharge = Math.max(0, Math.min(100, prev.bonusCharge + chargeGain));
       let nextStars = prev.bonusStars;
       if (nextCharge >= 100 && prev.bonusCharge < 100) {
         nextStars += 1;
       }
 
-      const danceTimeActive = nextCombo >= 10 || nextCharge >= 100;
+      let nextRemaining = prev.bonusRemainingSec;
+      const shouldActivate = nextCombo >= 8 || nextCharge >= 100;
+      if (shouldActivate && !prev.danceTimeActive) {
+        nextRemaining = 11;
+      } else if (prev.danceTimeActive && isHit) {
+        nextRemaining = Math.min(12, Math.max(nextRemaining, 5) + 0.55);
+      } else if (!isHit && !shieldSavesCombo) {
+        nextRemaining = Math.max(0, nextRemaining - 4);
+      } else if (shieldSavesCombo) {
+        nextRemaining = Math.max(0, nextRemaining - 2.2);
+      }
+
+      const danceTimeActive = nextRemaining > 0 && (prev.danceTimeActive || shouldActivate);
       if (danceTimeActive && !prevBonusActiveRef.current) {
         prevBonusActiveRef.current = true;
         sfxEngine.playBonusActivate();
       } else if (!danceTimeActive) {
         prevBonusActiveRef.current = false;
-        if (!isHit && prev.danceTimeActive) {
-          nextCharge = Math.max(0, nextCharge - 15);
-        }
+        nextRemaining = 0;
       }
 
       const healthGain =
-        event.type === 'perfect' ? 5 : event.type === 'bagus' ? 3 : event.type === 'good' ? 1 : -8;
+        event.type === 'perfect' ? 5 : event.type === 'bagus' ? 3 : event.type === 'good' ? 1 : -7;
       const nextHealth = Math.max(8, Math.min(100, prev.health + healthGain));
 
       const comboMultiplier = danceTimeActive && isHit ? 1.5 : 1;
@@ -789,13 +932,14 @@ export default function App() {
         score: prev.score + deltaPoints,
         combo: nextCombo,
         maxCombo: Math.max(prev.maxCombo, nextCombo),
-        perfect: prev.perfect + (event.type === 'perfect' ? 1 : 0),
-        bagus: prev.bagus + (event.type === 'bagus' ? 1 : 0),
+        perfect: prev.perfect + (event.type === 'perfect' && !event.isHoldBonus ? 1 : 0),
+        bagus: prev.bagus + (event.type === 'bagus' && !event.isHoldBonus ? 1 : 0),
         good: prev.good + (event.type === 'good' ? 1 : 0),
         miss: prev.miss + (event.type === 'miss' ? 1 : 0),
         health: nextHealth,
         bonusCharge: nextCharge,
         bonusStars: nextStars,
+        bonusRemainingSec: nextRemaining,
         lastJudgement: {
           ...event,
           points: deltaPoints,
@@ -850,6 +994,7 @@ export default function App() {
           sceneMode={screen}
           bpm={chart?.bpm || selectedTrack.bpmHint || 120}
           danceTime={screen === 'playing' && stats.danceTimeActive}
+          combo={screen === 'playing' ? stats.combo : 0}
           isPlaying={
             screen === 'menu' ||
             screen === 'characters' ||
@@ -864,6 +1009,8 @@ export default function App() {
           bubuLoadout={bubuLoadout}
           rikoLoadout={rikoLoadout}
           stageConcertLight={Boolean(profile.equippedStageLightId)}
+          particleStyle={activeParticleStyle}
+          stageTheme={activeStageTheme}
         />
       </div>
 
@@ -1462,6 +1609,7 @@ export default function App() {
                 ) : (
                   filteredTracks.map((track) => {
                     const active = track.id === selectedTrack.id;
+                    const isPreviewingThis = previewPlaying && previewTrackId === track.id;
                     const isEmpty = track.sizeBytes === 0;
                     const rec = profile.records[track.id];
                     return (
@@ -1471,11 +1619,32 @@ export default function App() {
                         onClick={() => {
                           sfxEngine.playUiClick();
                           setSelectedTrackId(track.id);
+                          if (autoPreviewEnabled && !isEmpty) {
+                            playChorusPreviewForTrack(track);
+                          }
+                        }}
+                        onMouseEnter={() => {
+                          if (!autoPreviewEnabled || isEmpty) return;
+                          if (previewPlaying && previewTrackId === track.id) return;
+                          if (hoverPreviewTimerRef.current !== null) {
+                            window.clearTimeout(hoverPreviewTimerRef.current);
+                          }
+                          hoverPreviewTimerRef.current = window.setTimeout(() => {
+                            playChorusPreviewForTrack(track);
+                          }, 220);
+                        }}
+                        onMouseLeave={() => {
+                          if (hoverPreviewTimerRef.current !== null) {
+                            window.clearTimeout(hoverPreviewTimerRef.current);
+                            hoverPreviewTimerRef.current = null;
+                          }
                         }}
                         className={`w-full text-left px-3 py-2 border-2 flex items-center justify-between gap-2.5 transition-all cursor-pointer ${
                           active
                             ? 'border-[#22D3EE] bg-[#1E143B] shadow-[3px_3px_0px_#22D3EE]'
-                            : 'border-white/15 bg-[#09090B]/80 hover:border-white/50'
+                            : isPreviewingThis
+                              ? 'border-[#FF5E7E] bg-[#1A1033]'
+                              : 'border-white/15 bg-[#09090B]/80 hover:border-white/50'
                         }`}
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -1483,12 +1652,18 @@ export default function App() {
                             className={`w-8 h-8 border-2 border-[#09090B] flex items-center justify-center shrink-0 ${
                               isEmpty
                                 ? 'bg-red-900 text-red-200'
-                                : active
-                                  ? 'bg-[#22D3EE] text-[#09090B]'
-                                  : 'bg-[#251845] text-white'
+                                : isPreviewingThis
+                                  ? 'bg-[#FF5E7E] text-white'
+                                  : active
+                                    ? 'bg-[#22D3EE] text-[#09090B]'
+                                    : 'bg-[#251845] text-white'
                             }`}
                           >
-                            <Music2 className="w-4 h-4" />
+                            {isPreviewingThis ? (
+                              <Volume2 className="w-4 h-4 animate-pulse" />
+                            ) : (
+                              <Music2 className="w-4 h-4" />
+                            )}
                           </div>
                           <div className="min-w-0">
                             <p className="font-bold text-xs sm:text-sm text-white truncate">
@@ -1496,10 +1671,16 @@ export default function App() {
                             </p>
                             <p
                               className={`text-[10px] sm:text-[11px] truncate ${
-                                isEmpty ? 'text-red-400 font-semibold' : 'text-white/60'
+                                isEmpty
+                                  ? 'text-red-400 font-semibold'
+                                  : isPreviewingThis
+                                    ? 'text-[#FDE047] font-bold'
+                                    : 'text-white/60'
                               }`}
                             >
-                              {track.subtitle}
+                              {isPreviewingThis
+                                ? `Cuplikan Reff · ${previewSecondsLeft}d`
+                                : track.subtitle}
                             </p>
                           </div>
                         </div>
@@ -1531,7 +1712,7 @@ export default function App() {
                   </p>
                 ) : chart ? (
                   <>
-                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
                       <div className="flex items-center gap-2 text-[11px] font-mono-num font-bold text-white">
                         <span className="text-[#22D3EE]">{chart.bpm} BPM</span>
                         <span aria-hidden="true">·</span>
@@ -1539,21 +1720,38 @@ export default function App() {
                         <span aria-hidden="true">·</span>
                         <span className="text-[#FDE047]">{chart.notes.length} Panah</span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={toggleSongPreview}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 border border-white/40 bg-[#1E143B] hover:border-[#22D3EE] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                      >
-                        {previewPlaying ? (
-                          <>
-                            <Pause className="w-3 h-3 text-[#FF5E7E]" /> Stop
-                          </>
-                        ) : (
-                          <>
-                            <Headphones className="w-3 h-3 text-[#22D3EE]" /> Preview
-                          </>
-                        )}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfxEngine.playUiClick();
+                            setAutoPreviewEnabled((v) => !v);
+                          }}
+                          title="Putar otomatis cuplikan reff 10 detik saat klik/hover lagu"
+                          className={`px-2 py-1 border text-[10px] font-extrabold cursor-pointer whitespace-nowrap ${
+                            autoPreviewEnabled
+                              ? 'border-[#22D3EE] bg-[#22D3EE]/15 text-[#22D3EE]'
+                              : 'border-white/25 bg-[#09090B] text-white/60'
+                          }`}
+                        >
+                          Auto Reff {autoPreviewEnabled ? 'ON' : 'OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={toggleSongPreview}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-white/40 bg-[#1E143B] hover:border-[#22D3EE] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                        >
+                          {previewPlaying && previewTrackId === selectedTrack.id ? (
+                            <>
+                              <Pause className="w-3 h-3 text-[#FF5E7E]" /> Stop ({previewSecondsLeft}d)
+                            </>
+                          ) : (
+                            <>
+                              <Headphones className="w-3 h-3 text-[#22D3EE]" /> Reff 10d
+                            </>
+                          )}
+                        </button>
+                      </div>
                     </div>
                     <div className="h-6 sm:h-7 flex items-end gap-[2px]">
                       {chart.waveform.map((val, idx) => (
@@ -1830,7 +2028,8 @@ export default function App() {
                   <p>
                     Tekan <span className="font-mono-num font-bold text-white">← ↓ →</span>,{' '}
                     <span className="font-mono-num font-bold text-white">A S D</span>, atau tap
-                    lingkaran target.{' '}
+                    area layar bawah (mendukung multi-sentuh Double Tap &amp; Hold Note{' '}
+                    <strong className="text-[#FDE047]">TAHAN +150</strong>).{' '}
                     <strong className="text-[#FDE047]">PERFECT +300</strong> ·{' '}
                     <strong className="text-[#38BDF8]">BAGUS +200</strong> ·{' '}
                     <strong className="text-[#FF5E7E]">GOOD +100</strong> ·{' '}
@@ -1865,6 +2064,7 @@ export default function App() {
               isPlaying={countdown === null}
               isPaused={isPaused}
               bonusActive={stats.danceTimeActive}
+              particleStyle={activeParticleStyle}
               getAudioTime={getAudioTime}
               onJudgement={handleJudgement}
             />
@@ -1927,13 +2127,13 @@ export default function App() {
               </div>
             </div>
 
-            {/* Bonus Showtime Banner */}
+            {/* Bonus Showtime Banner with Live Timer */}
             {stats.danceTimeActive && (
               <div className="pointer-events-none absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 z-20">
                 <div className="-skew-x-12 bg-[#FDE047] border-[3px] border-[#09090B] px-4 py-0.5 sm:py-1 shadow-[4px_4px_0px_#09090B]">
                   <span className="skew-x-12 inline-flex items-center gap-1.5 font-display text-[11px] sm:text-sm font-black italic text-[#09090B] whitespace-nowrap">
                     <Star className="w-3.5 h-3.5 fill-current" />
-                    BONUS DANCE TIME · POIN 1.5x!
+                    BONUS DANCE TIME · POIN 1.5x · {Math.ceil(stats.bonusRemainingSec)}d
                   </span>
                 </div>
               </div>
@@ -1988,7 +2188,7 @@ export default function App() {
                 >
                   <div className="skew-x-6">
                     <p className="text-xs font-bold text-white/80 mb-1">
-                      Tekan Panah ← ↓ →, A S D, atau Tap Lingkaran!
+                      Tekan ← ↓ →, A S D, atau Tap Area Layar Bawah! Tahan saat ada ekor TAHAN
                     </p>
                     <p className="font-display text-6xl sm:text-7xl font-black italic text-[#FDE047] font-mono-num comic-outline-md">
                       {countdown}
@@ -2243,21 +2443,68 @@ export default function App() {
                 </span>
               </div>
 
+              {/* Category Filter Tabs */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: 'Semua Item' },
+                    { id: 'char', label: 'Aksesoris Karakter' },
+                    { id: 'fx', label: 'Efek Tap & Konser' },
+                    { id: 'theme', label: 'Skin Panggung' },
+                  ] as const
+                ).map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      sfxEngine.playUiClick();
+                      setShopCategory(cat.id);
+                    }}
+                    className={`px-2.5 py-1 text-[11px] font-black border-2 transition-colors cursor-pointer ${
+                      shopCategory === cat.id
+                        ? 'border-[#09090B] bg-[#FDE047] text-[#09090B]'
+                        : 'border-white/20 bg-[#09090B] text-white/75 hover:border-white'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
               {/* Shop Item Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3">
-                {SHOP_ITEMS.map((item) => {
+                {SHOP_ITEMS.filter((item) => {
+                  if (shopCategory === 'char') {
+                    return item.slot === 'guitar' || item.slot === 'headphone' || item.slot === 'pattern';
+                  }
+                  if (shopCategory === 'fx') {
+                    return item.slot === 'particle' || item.slot === 'stage';
+                  }
+                  if (shopCategory === 'theme') {
+                    return item.slot === 'stageTheme';
+                  }
+                  return true;
+                }).map((item) => {
                   const owned = profile.ownedItems.includes(item.id);
                   const targetLoadout = profile.equippedByChar[shopTargetChar];
+                  const isGlobalSlot =
+                    item.slot === 'stage' ||
+                    item.slot === 'particle' ||
+                    item.slot === 'stageTheme';
                   const isEquippedHere =
                     item.slot === 'stage'
                       ? profile.equippedStageLightId === item.id
-                      : item.slot === 'guitar'
-                        ? targetLoadout.guitarId === item.id
-                        : item.slot === 'headphone'
-                          ? targetLoadout.headphoneId === item.id
-                          : item.slot === 'pattern'
-                            ? targetLoadout.patternId === item.id
-                            : false;
+                      : item.slot === 'particle'
+                        ? profile.equippedParticleId === item.id
+                        : item.slot === 'stageTheme'
+                          ? profile.equippedStageThemeId === item.id
+                          : item.slot === 'guitar'
+                            ? targetLoadout.guitarId === item.id
+                            : item.slot === 'headphone'
+                              ? targetLoadout.headphoneId === item.id
+                              : item.slot === 'pattern'
+                                ? targetLoadout.patternId === item.id
+                                : false;
 
                   const canAfford = profile.coins >= item.price;
 
@@ -2312,7 +2559,7 @@ export default function App() {
                                 <Check className="w-3 h-3" /> Lepas
                               </>
                             ) : owned ? (
-                              item.slot === 'stage' ? (
+                              isGlobalSlot ? (
                                 'Aktifkan'
                               ) : (
                                 `Apply ke ${shopTargetChar.toUpperCase()}`
@@ -2334,8 +2581,7 @@ export default function App() {
 
               <div className="bg-[#09090B] border-2 border-[#FDE047] px-3.5 py-2 text-[11px] font-semibold text-white/85 flex items-center gap-2">
                 <Crown className="w-4 h-4 text-[#FDE047] shrink-0" />
-                Item hanya terpasang ke karakter yang dipilih ({shopTargetChar.toUpperCase()}),
-                kecuali Cahaya Konser untuk seluruh panggung.
+                Gitar, pola, &amp; headphone hanya terpasang ke karakter terpilih ({shopTargetChar.toUpperCase()}), sedangkan Efek Tap, Cahaya Konser, &amp; Skin Panggung aktif di seluruh stage.
               </div>
 
               <button

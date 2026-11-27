@@ -117,6 +117,35 @@ export function analyzeAudioToChart(
     waveform[b] = Math.min(1, Math.max(0.08, waveform[b] / maxPeak));
   }
 
+  // Find peak-energy ~10s chorus/reff section using prefix sums over energies
+  const previewLenSec = Math.min(10, Math.max(3, duration * 0.5));
+  const winFrames = Math.max(1, Math.min(frameCount, Math.floor(previewLenSec / hopSec)));
+  let chorusStartSec = 0;
+  if (frameCount > winFrames + 2) {
+    const prefix = new Float64Array(frameCount + 1);
+    for (let f = 0; f < frameCount; f++) {
+      prefix[f + 1] = prefix[f] + energies[f];
+    }
+    const minF = duration > 24 ? Math.floor(frameCount * 0.15) : 0;
+    const maxF = Math.max(
+      minF + 1,
+      Math.min(
+        frameCount - winFrames - 1,
+        duration > 24 ? Math.floor(frameCount * 0.82) - winFrames : frameCount - winFrames - 1,
+      ),
+    );
+    let bestEnergySum = -1;
+    let bestStartFrame = minF;
+    for (let f = minF; f <= maxF; f++) {
+      const sum = prefix[f + winFrames] - prefix[f];
+      if (sum > bestEnergySum) {
+        bestEnergySum = sum;
+        bestStartFrame = f;
+      }
+    }
+    chorusStartSec = Number(Math.max(0, Math.min(duration - 2, bestStartFrame * hopSec)).toFixed(2));
+  }
+
   // Compute local spectral flux (energy rise)
   const flux = new Float32Array(frameCount);
   for (let f = 1; f < frameCount; f++) {
@@ -159,7 +188,7 @@ export function analyzeAudioToChart(
         ? Math.max(0.24, beatSec * 0.46)
         : Math.max(0.15, beatSec * 0.32);
 
-  const allowDouble = difficulty === 'pro';
+  const allowDouble = difficulty === 'pro' || difficulty === 'normal';
   const startLeadSec = 1.6;
   const endMarginSec = 1.1;
 
@@ -190,14 +219,16 @@ export function analyzeAudioToChart(
     }
   }
 
-  // Assign 3 ergonomic lanes (Left 0, Center/Down 1, Right 2)
+  // Assign 3 ergonomic lanes (Left 0, Center/Down 1, Right 2) with Hold Notes & Double Taps
   const notes: BeatNote[] = [];
+  const laneBusyUntil: [number, number, number] = [-1, -1, -1];
   let prevLane: Lane = 1;
   let contourDir = 1;
   let noteId = 1;
 
   for (let i = 0; i < filteredNotes.length; i++) {
     const item = filteredNotes[i];
+    const t = Number(item.time.toFixed(3));
     const roll = (Math.sin(item.time * 7.3 + i * 1.9) + 1) * 0.5;
     let nextLane: Lane;
 
@@ -220,26 +251,71 @@ export function analyzeAudioToChart(
       }
     }
 
+    // Ensure target lane isn't occupied by an ongoing Hold Note tail
+    if (t < laneBusyUntil[nextLane]) {
+      const altLanes: Lane[] = ([0, 1, 2] as Lane[]).filter((l) => t >= laneBusyUntil[l]);
+      if (altLanes.length === 0) continue;
+      nextLane = altLanes[i % altLanes.length];
+    }
+
+    const nextItem = filteredNotes[i + 1];
+    const nextGap = nextItem ? nextItem.time - item.time : Math.max(0, duration - item.time - 1.2);
+
+    // Double Tap chords on energetic accents
+    const shouldDouble =
+      allowDouble &&
+      ((difficulty === 'pro' && item.energy > 0.64 && i % 4 === 0) ||
+        (difficulty === 'normal' && item.energy > 0.74 && i % 7 === 0 && nextGap >= 0.35));
+
+    let pairLane: Lane | null = null;
+    if (shouldDouble) {
+      const candidatePair = (nextLane === 1 ? (i % 2 === 0 ? 0 : 2) : nextLane === 0 ? 2 : 0) as Lane;
+      if (t >= laneBusyUntil[candidatePair]) {
+        pairLane = candidatePair;
+      }
+    }
+
+    // Hold Notes on musical sustains / longer gaps (never simultaneous with Double Tap)
+    let holdDuration: number | undefined;
+    if (pairLane === null) {
+      const minHoldGap =
+        difficulty === 'santai'
+          ? Math.max(0.92, beatSec * 1.55)
+          : difficulty === 'normal'
+            ? Math.max(0.74, beatSec * 1.32)
+            : Math.max(0.66, beatSec * 1.18);
+      const modulo = difficulty === 'santai' ? 3 : difficulty === 'normal' ? 4 : 5;
+      if (nextGap >= minHoldGap && i % modulo === 2 && t + 0.55 < duration - 0.55) {
+        const rawDur = Math.min(1.4, Math.max(0.45, nextGap * 0.6));
+        if (t + rawDur < duration - 0.5) {
+          holdDuration = Number(rawDur.toFixed(3));
+        }
+      }
+    }
+
     notes.push({
       id: noteId++,
-      time: Number(item.time.toFixed(3)),
+      time: t,
+      holdDuration,
+      isDouble: pairLane !== null,
       lane: nextLane,
       energy: item.energy,
       hit: false,
       missed: false,
     });
+    laneBusyUntil[nextLane] = t + (holdDuration ?? 0) + 0.16;
 
-    // On Pro difficulty, high-energy accents occasionally spawn a 2-key chord
-    if (allowDouble && item.energy > 0.78 && i % 5 === 0) {
-      const pairLane = (nextLane === 1 ? 0 : nextLane === 0 ? 2 : 0) as Lane;
+    if (pairLane !== null) {
       notes.push({
         id: noteId++,
-        time: Number(item.time.toFixed(3)),
+        time: t,
+        isDouble: true,
         lane: pairLane,
         energy: item.energy,
         hit: false,
         missed: false,
       });
+      laneBusyUntil[pairLane] = t + 0.16;
     }
 
     prevLane = nextLane;
@@ -248,6 +324,7 @@ export function analyzeAudioToChart(
   return {
     bpm,
     duration,
+    chorusStartSec,
     notes,
     waveform,
     audioBuffer,

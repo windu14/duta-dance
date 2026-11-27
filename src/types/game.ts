@@ -10,8 +10,10 @@ export type JudgementType = 'perfect' | 'bagus' | 'good' | 'miss';
 export type GameScreen = 'menu' | 'characters' | 'songs' | 'profile' | 'playing' | 'results';
 
 export type PatternStyle = 'stars' | 'polka';
+export type ParticleStyle = 'default' | 'hearts' | 'lightning' | 'rainbow';
+export type StageThemeId = 'default' | 'sunset' | 'neoncity';
 
-export type ShopSlot = 'guitar' | 'pattern' | 'headphone' | 'stage' | 'soon';
+export type ShopSlot = 'guitar' | 'pattern' | 'headphone' | 'stage' | 'particle' | 'stageTheme';
 
 export interface ShopItem {
   id: string;
@@ -24,6 +26,8 @@ export interface ShopItem {
   guitarHex?: number;
   headphoneHex?: number;
   patternStyle?: PatternStyle;
+  particleStyle?: ParticleStyle;
+  stageTheme?: StageThemeId;
   available: boolean;
 }
 
@@ -89,14 +93,59 @@ export const SHOP_ITEMS: ShopItem[] = [
     available: true,
   },
   {
-    id: 'skin-rockstar',
-    name: 'Jaket Kulit Rockstar Dudu',
-    category: 'Kostum 3D',
-    slot: 'soon',
-    description: 'Setelan konser rock edisi spesial segera hadir.',
-    price: 500,
-    accent: '#EC4899',
-    available: false,
+    id: 'fx-hearts-25',
+    name: 'Efek Partikel Hati Pastel',
+    category: 'Efek Tap Panah',
+    slot: 'particle',
+    description: 'Ledakan partikel hati pastel romantis saat menekan panah.',
+    price: 25,
+    accent: '#FB7185',
+    particleStyle: 'hearts',
+    available: true,
+  },
+  {
+    id: 'fx-lightning-40',
+    name: 'Efek Petir Neon Cyber',
+    category: 'Efek Tap Panah',
+    slot: 'particle',
+    description: 'Kilatan petir neon biru-ungu setiap hit Perfect & Bagus.',
+    price: 40,
+    accent: '#38BDF8',
+    particleStyle: 'lightning',
+    available: true,
+  },
+  {
+    id: 'fx-rainbow-60',
+    name: 'Efek Kembang Api Pelangi',
+    category: 'Efek Tap Panah',
+    slot: 'particle',
+    description: 'Pesta kembang api pelangi meriah di layar & panggung 3D!',
+    price: 60,
+    accent: '#F472B6',
+    particleStyle: 'rainbow',
+    available: true,
+  },
+  {
+    id: 'theme-sunset-45',
+    name: 'Skin Panggung Pantai Senja',
+    category: 'Skin Panggung 3D',
+    slot: 'stageTheme',
+    description: 'Panggung senja hangat dengan langit oranye-ungu & lantai emas.',
+    price: 45,
+    accent: '#FB923C',
+    stageTheme: 'sunset',
+    available: true,
+  },
+  {
+    id: 'theme-neoncity-75',
+    name: 'Skin Panggung Kota Neon',
+    category: 'Skin Panggung 3D',
+    slot: 'stageTheme',
+    description: 'Panggung malam futuristik dengan gedung neon & lantai grid cyan.',
+    price: 75,
+    accent: '#22D3EE',
+    stageTheme: 'neoncity',
+    available: true,
   },
 ];
 
@@ -116,6 +165,8 @@ export interface PlayerProfile {
   ownedItems: string[];
   equippedByChar: Record<SingleCharacterId, CharacterLoadout>;
   equippedStageLightId: string | null;
+  equippedParticleId: string | null;
+  equippedStageThemeId: string | null;
   records: Record<string, SongRecord>;
 }
 
@@ -135,15 +186,20 @@ export interface MusicTrack {
 export interface BeatNote {
   id: number;
   time: number;
+  holdDuration?: number;
+  isDouble?: boolean;
   lane: Lane;
   energy: number;
   hit: boolean;
   missed: boolean;
+  holding?: boolean;
+  holdCompleted?: boolean;
 }
 
 export interface AnalyzedChart {
   bpm: number;
   duration: number;
+  chorusStartSec: number;
   notes: BeatNote[];
   waveform: number[];
   audioBuffer: AudioBuffer;
@@ -155,6 +211,7 @@ export interface JudgementEvent {
   lane: Lane;
   points: number;
   timestamp: number;
+  isHoldBonus?: boolean;
 }
 
 export interface GameStats {
@@ -168,6 +225,7 @@ export interface GameStats {
   health: number;
   bonusCharge: number;
   bonusStars: number;
+  bonusRemainingSec: number;
   lastJudgement: JudgementEvent | null;
   danceTimeActive: boolean;
 }

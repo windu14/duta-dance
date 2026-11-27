@@ -6,7 +6,14 @@ import {
   createDuduBubuCharacter,
   type DuduBubuRig,
 } from '../three/duduBubuModels';
-import type { CharacterId, GameScreen, JudgementEvent, Lane } from '../types/game';
+import type {
+  CharacterId,
+  GameScreen,
+  JudgementEvent,
+  Lane,
+  ParticleStyle,
+  StageThemeId,
+} from '../types/game';
 
 interface ThreeStageProps {
   character: CharacterId;
@@ -14,6 +21,7 @@ interface ThreeStageProps {
   bpm: number;
   danceTime: boolean;
   isPlaying: boolean;
+  combo?: number;
   lastJudgement: JudgementEvent | null;
   analyserNode?: AnalyserNode | null;
   previewMoveSeq?: number;
@@ -21,6 +29,8 @@ interface ThreeStageProps {
   bubuLoadout: CharacterLoadoutProps;
   rikoLoadout: CharacterLoadoutProps;
   stageConcertLight?: boolean;
+  particleStyle?: ParticleStyle;
+  stageTheme?: StageThemeId;
 }
 
 interface BurstParticle {
@@ -114,7 +124,10 @@ function createPlazaStageTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function buildBackgroundPlaza(): THREE.Group {
+function buildBackgroundPlaza(): {
+  group: THREE.Group;
+  winMat: THREE.MeshBasicMaterial;
+} {
   const group = new THREE.Group();
 
   const buildings = [
@@ -156,7 +169,7 @@ function buildBackgroundPlaza(): THREE.Group {
     group.add(bGroup);
   });
 
-  return group;
+  return { group, winMat };
 }
 
 const _dummyObj = new THREE.Object3D();
@@ -168,6 +181,7 @@ export function ThreeStage({
   bpm,
   danceTime,
   isPlaying,
+  combo = 0,
   lastJudgement,
   analyserNode = null,
   previewMoveSeq = 0,
@@ -175,6 +189,8 @@ export function ThreeStage({
   bubuLoadout,
   rikoLoadout,
   stageConcertLight = false,
+  particleStyle = 'default',
+  stageTheme = 'default',
 }: ThreeStageProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -185,8 +201,11 @@ export function ThreeStage({
     bpm,
     danceTime,
     isPlaying,
+    combo,
     analyserNode,
     stageConcertLight,
+    particleStyle,
+    stageTheme,
   });
   stateRef.current = {
     character,
@@ -194,8 +213,11 @@ export function ThreeStage({
     bpm,
     danceTime,
     isPlaying,
+    combo,
     analyserNode,
     stageConcertLight,
+    particleStyle,
+    stageTheme,
   };
 
   const rigsRef = useRef<{
@@ -247,15 +269,27 @@ export function ThreeStage({
       riko?.triggerDance(lastJudgement.lane, lastJudgement.type);
     }
 
+    const fxPalette =
+      particleStyle === 'hearts'
+        ? [0xfb7185, 0xf472b6, 0xfda4af]
+        : particleStyle === 'lightning'
+          ? [0x22d3ee, 0x38bdf8, 0xa855f7]
+          : particleStyle === 'rainbow'
+            ? [0xff5e7e, 0xfbbf24, 0x4ade80, 0x22d3ee, 0xa855f7]
+            : [0xfbbf24, 0xff5e7e, 0x22d3ee];
+
     if (lastJudgement.type === 'perfect') {
-      spawnBurst?.(0xfbbf24, 8);
-      spawnBurst?.(0xff5e7e, 5);
-      cameraPunch(0.24);
+      spawnBurst?.(fxPalette[0], 7);
+      spawnBurst?.(fxPalette[1 % fxPalette.length], 5);
+      if (particleStyle === 'rainbow') {
+        spawnBurst?.(fxPalette[2], 4);
+      }
+      cameraPunch(lastJudgement.isHoldBonus ? 0.3 : 0.24);
     } else if (lastJudgement.type === 'bagus') {
-      spawnBurst?.(0x22d3ee, 5);
+      spawnBurst?.(fxPalette[fxPalette.length - 1], 5);
       cameraPunch(0.12);
     }
-  }, [lastJudgement, character]);
+  }, [lastJudgement, character, particleStyle]);
 
   useEffect(() => {
     if (previewMoveSeq === 0 || previewMoveSeq === lastPreviewSeqRef.current) return;
@@ -346,7 +380,7 @@ export function ThreeStage({
     rimLight.position.set(-5, 4.5, -3.5);
     scene.add(rimLight);
 
-    const plazaBg = buildBackgroundPlaza();
+    const { group: plazaBg, winMat: plazaWinMat } = buildBackgroundPlaza();
     scene.add(plazaBg);
 
     const floorGeo = new THREE.CircleGeometry(40, 48);
@@ -364,6 +398,15 @@ export function ThreeStage({
     const floorColorMenu = new THREE.Color(0x21143a);
     const floorColorChars = new THREE.Color(0x160a0f);
     const floorColorPlay = new THREE.Color(0xf4d5c6);
+    const bgSunsetMenu = new THREE.Color(0x3b1236);
+    const bgSunsetPlay = new THREE.Color(0xff9a62);
+    const floorSunsetMenu = new THREE.Color(0x4a1942);
+    const floorSunsetPlay = new THREE.Color(0xfec89a);
+    const bgNeonMenu = new THREE.Color(0x090d26);
+    const bgNeonPlay = new THREE.Color(0x0b1128);
+    const floorNeonMenu = new THREE.Color(0x050816);
+    const floorNeonPlay = new THREE.Color(0x0e1633);
+    const tmpSkinColor = new THREE.Color();
 
     const stageGroup = new THREE.Group();
     scene.add(stageGroup);
@@ -542,6 +585,7 @@ export function ThreeStage({
     const clock = new THREE.Clock();
     let frameId = 0;
     let disposed = false;
+    let lastFireworkElapsed = 0;
 
     const handleResize = () => {
       if (!container || disposed) return;
@@ -582,8 +626,11 @@ export function ThreeStage({
         bpm: currentBpm,
         danceTime,
         isPlaying: playing,
+        combo: currentCombo,
         analyserNode: analyser,
         stageConcertLight: concertLight,
+        particleStyle: fxStyle,
+        stageTheme: theme,
       } = stateRef.current;
 
       const isCharSelect = mode === 'characters';
@@ -648,7 +695,7 @@ export function ThreeStage({
       if (showBubu) bubu.update(dt, elapsed + 0.035, currentBpm, danceTime, playing);
       if (showRiko) riko.update(dt, elapsed + 0.07, currentBpm, danceTime, playing);
 
-      plazaBg.visible = !isCharSelect && !isDarkConcert;
+      plazaBg.visible = !isCharSelect && (!isDarkConcert || theme === 'neoncity');
       stageGroup.visible = !isCharSelect;
 
       let hasFft = false;
@@ -658,9 +705,24 @@ export function ThreeStage({
       }
 
       const beatPulse = Math.pow(Math.abs(Math.sin(elapsed * (currentBpm / 60) * Math.PI)), 2);
+      const isHighCombo = playing && (currentCombo >= 8 || danceTime);
+      const isMaxFever = playing && (currentCombo >= 20 || danceTime);
+
+      // Periodic stage firework bursts on high combo / Bonus Fever
+      if (mode === 'playing' && isMaxFever && elapsed - lastFireworkElapsed > 0.9) {
+        lastFireworkElapsed = elapsed;
+        const fwColor =
+          fxStyle === 'hearts'
+            ? 0xfb7185
+            : fxStyle === 'lightning'
+              ? 0x22d3ee
+              : eqPalette[Math.floor(elapsed * 2) % eqPalette.length];
+        spawnBurst(fwColor, 5);
+      }
 
       eqInstanced.visible = !isCharSelect;
       if (!isCharSelect) {
+        const comboBoost = isMaxFever ? 1.35 : isHighCombo ? 1.15 : 1;
         for (let i = 0; i < EQ_COUNT; i++) {
           const angle = THREE.MathUtils.mapLinear(
             i,
@@ -674,11 +736,12 @@ export function ThreeStage({
           const z = -Math.cos(angle) * radius + 1.1;
 
           let targetH =
-            0.35 + Math.abs(Math.sin(elapsed * 2.4 + i * 0.45)) * 0.42 + beatPulse * 0.35;
+            (0.35 + Math.abs(Math.sin(elapsed * 2.4 + i * 0.45)) * 0.42 + beatPulse * 0.35) *
+            comboBoost;
           if (hasFft) {
             const bin = Math.min(freqData.length - 1, Math.floor((i / EQ_COUNT) * 32));
             const norm = freqData[bin] / 255;
-            targetH = 0.3 + norm * (danceTime ? 2.5 : 1.9);
+            targetH = 0.3 + norm * (danceTime ? 2.8 : 2.1) * comboBoost;
           }
 
           eqHeights[i] = THREE.MathUtils.damp(eqHeights[i], targetH, 14, dt);
@@ -691,77 +754,140 @@ export function ThreeStage({
         eqInstanced.instanceMatrix.needsUpdate = true;
       }
 
-      const ringScale = 1 + beatPulse * (danceTime || concertLight ? 0.11 : 0.045);
+      const ringScale = 1 + beatPulse * (isMaxFever || concertLight ? 0.13 : 0.045);
       beatRing.scale.set(ringScale, ringScale, 1);
-      beatRingMat.color.setHex(danceTime ? 0xfbbf24 : concertLight ? 0x22d3ee : 0xff5e7e);
+      beatRingMat.color.setHex(
+        danceTime
+          ? 0xfbbf24
+          : theme === 'neoncity'
+            ? 0x22d3ee
+            : theme === 'sunset'
+              ? 0xfb923c
+              : concertLight
+                ? 0x22d3ee
+                : 0xff5e7e,
+      );
       beatRingMat.opacity =
-        danceTime || concertLight ? 0.78 + beatPulse * 0.2 : 0.42 + beatPulse * 0.22;
+        isMaxFever || concertLight ? 0.8 + beatPulse * 0.2 : 0.42 + beatPulse * 0.22;
 
       if (playing) {
-        deckMesh.rotation.y += dt * (danceTime ? 0.55 : 0.22);
+        deckMesh.rotation.y += dt * (isMaxFever ? 0.65 : isHighCombo ? 0.36 : 0.22);
       }
 
-      // Cahaya Konser Panggung item lights up sweeping spotlights & neon rim lighting!
-      const targetBeamOp = concertLight ? 0.26 : danceTime || isDarkConcert ? 0.09 : 0;
+      // Cahaya Konser Panggung & High Combo Stage Lighting
+      const targetBeamOp = concertLight
+        ? 0.28
+        : isMaxFever
+          ? 0.22
+          : isHighCombo
+            ? 0.14
+            : isDarkConcert
+              ? 0.09
+              : 0;
       beamMatL.opacity = THREE.MathUtils.damp(beamMatL.opacity, targetBeamOp, 6, dt);
       beamMatR.opacity = beamMatL.opacity;
-      if (concertLight) {
-        beamMatL.color.setHSL((elapsed * 0.22) % 1, 0.9, 0.6);
-        beamMatR.color.setHSL((elapsed * 0.22 + 0.5) % 1, 0.9, 0.6);
-        rimLight.intensity = 1.65 + beatPulse * 0.6;
-        rimLight.color.setHSL((elapsed * 0.18 + 0.25) % 1, 0.85, 0.62);
+      if (concertLight || isMaxFever) {
+        beamMatL.color.setHSL((elapsed * 0.24) % 1, 0.9, 0.6);
+        beamMatR.color.setHSL((elapsed * 0.24 + 0.5) % 1, 0.9, 0.6);
+        rimLight.intensity = 1.65 + beatPulse * 0.65;
+        rimLight.color.setHSL((elapsed * 0.2 + 0.25) % 1, 0.85, 0.62);
       } else {
-        beamMatL.color.setHex(0xfbbf24);
-        beamMatR.color.setHex(0x22d3ee);
-        rimLight.intensity = 0.9;
-        rimLight.color.setHex(0xff5e7e);
+        beamMatL.color.setHex(theme === 'neoncity' ? 0x22d3ee : 0xfbbf24);
+        beamMatR.color.setHex(theme === 'sunset' ? 0xfb7185 : 0x22d3ee);
+        rimLight.intensity = 0.95;
+        rimLight.color.setHex(theme === 'neoncity' ? 0x22d3ee : 0xff5e7e);
       }
-      beamL.rotation.z = -0.28 + Math.sin(elapsed * (concertLight ? 3.1 : 2.1)) * (concertLight ? 0.24 : 0.12);
-      beamR.rotation.z = 0.28 - Math.sin(elapsed * (concertLight ? 3.1 : 2.1)) * (concertLight ? 0.24 : 0.12);
+      beamL.rotation.z =
+        -0.28 + Math.sin(elapsed * (concertLight ? 3.1 : 2.1)) * (concertLight ? 0.24 : 0.12);
+      beamR.rotation.z =
+        0.28 - Math.sin(elapsed * (concertLight ? 3.1 : 2.1)) * (concertLight ? 0.24 : 0.12);
 
+      // Dynamic Camera Orbit & Hero Zoom on High Combo
       camPunchValue = THREE.MathUtils.damp(camPunchValue, 0, 10, dt);
+      const comboZoom = mode === 'playing' && isMaxFever ? 0.55 : mode === 'playing' && isHighCombo ? 0.25 : 0;
       const baseZ = isCharSelect
         ? 8.8
         : isSongs
           ? 8.6
-          : charMode === 'trio'
-            ? danceTime
-              ? 8.2
-              : 8.8
-            : danceTime
-              ? 6.8
-              : 7.3;
+          : (charMode === 'trio' ? 8.7 : 7.25) - comboZoom;
+      const orbitAmp = isCharSelect
+        ? 0
+        : mode === 'playing' && isMaxFever
+          ? 1.55
+          : mode === 'playing' && isHighCombo
+            ? 0.85
+            : playing
+              ? 0.34
+              : 0.14;
+      const orbitSpeed = isMaxFever ? 1.15 : isHighCombo ? 0.88 : 0.68;
+
       camera.position.z = THREE.MathUtils.damp(camera.position.z, baseZ - camPunchValue, 8, dt);
       camera.position.x = THREE.MathUtils.damp(
         camera.position.x,
-        isCharSelect ? 0 : Math.sin(elapsed * 0.72) * (playing ? 0.28 : 0.12),
-        4,
+        Math.sin(elapsed * orbitSpeed) * orbitAmp,
+        4.5,
         dt,
       );
       camera.position.y = THREE.MathUtils.damp(
         camera.position.y,
-        isCharSelect ? 1.8 : 2.2 + Math.cos(elapsed * 0.85) * 0.06,
-        4,
+        isCharSelect
+          ? 1.8
+          : (isMaxFever ? 1.98 : 2.2) + Math.cos(elapsed * 0.95) * (isMaxFever ? 0.16 : 0.06),
+        4.5,
         dt,
       );
-      camera.lookAt(0, 1.32, 0);
+      camera.lookAt(0, isMaxFever ? 1.4 : 1.32, 0);
+
+      // Stage Skin Colors (Default / Pantai Senja / Kota Neon)
+      const plinthHex =
+        theme === 'sunset' ? 0xfb923c : theme === 'neoncity' ? 0x1e293b : 0xf4c7d0;
+      const deckSidesHex =
+        theme === 'sunset' ? 0xfde68a : theme === 'neoncity' ? 0x22d3ee : 0xf9dfe4;
+      const borderHex =
+        theme === 'neoncity' ? 0x22d3ee : theme === 'sunset' ? 0x7c2d12 : 0x3b2018;
+      const winHex =
+        theme === 'neoncity' ? 0x22d3ee : theme === 'sunset' ? 0xfef08a : 0xe0f2fe;
+
+      basePlinthMat.color.lerp(tmpSkinColor.setHex(plinthHex), 1 - Math.exp(-5 * dt));
+      deckSidesMat.color.lerp(tmpSkinColor.setHex(deckSidesHex), 1 - Math.exp(-5 * dt));
+      stageBorderMat.color.lerp(tmpSkinColor.setHex(borderHex), 1 - Math.exp(-5 * dt));
+      plazaWinMat.color.lerp(tmpSkinColor.setHex(winHex), 1 - Math.exp(-5 * dt));
 
       const targetBg = isCharSelect
         ? bgChars
-        : isDarkConcert
-          ? bgMenu
-          : danceTime
-            ? bgBonus
-            : bgSky;
+        : theme === 'sunset'
+          ? isDarkConcert
+            ? bgSunsetMenu
+            : danceTime
+              ? bgBonus
+              : bgSunsetPlay
+          : theme === 'neoncity'
+            ? isDarkConcert
+              ? bgNeonMenu
+              : bgNeonPlay
+            : isDarkConcert
+              ? bgMenu
+              : danceTime
+                ? bgBonus
+                : bgSky;
       (scene.background as THREE.Color).lerp(targetBg, 1 - Math.exp(-6 * dt));
       if (scene.fog instanceof THREE.FogExp2) {
         scene.fog.color.copy(scene.background as THREE.Color);
       }
+
       const targetFloor = isCharSelect
         ? floorColorChars
-        : isDarkConcert
-          ? floorColorMenu
-          : floorColorPlay;
+        : theme === 'sunset'
+          ? isDarkConcert
+            ? floorSunsetMenu
+            : floorSunsetPlay
+          : theme === 'neoncity'
+            ? isDarkConcert
+              ? floorNeonMenu
+              : floorNeonPlay
+            : isDarkConcert
+              ? floorColorMenu
+              : floorColorPlay;
       floorMat.color.lerp(targetFloor, 1 - Math.exp(-6 * dt));
 
       for (let i = particles.length - 1; i >= 0; i--) {
